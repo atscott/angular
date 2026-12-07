@@ -49,7 +49,7 @@ import {
 } from '@angular/router';
 import {EMPTY, Observable, of} from 'rxjs';
 import {delay} from 'rxjs/operators';
-import {timeout, useAutoTick} from '../../private/testing/src/utils';
+import {timeout, useAutoTick, waitFor} from '../../private/testing/src/utils';
 import {RouterTestingHarness} from '../testing';
 
 async function setupRouter(routes: Route[], ...features: RouterFeatures[]) {
@@ -2601,6 +2601,224 @@ describe('Router resources integration', () => {
       expect(router.currentNavigation()).toBeNull();
       expect(router.url).toBe('/login');
       sub.unsubscribe();
+    });
+
+    it('should run resolve and independent resources in parallel', async () => {
+      const resolverDeferred = Promise.withResolvers<string>();
+      const resourceDeferred = Promise.withResolvers<string>();
+      const events: string[] = [];
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'parallel',
+          component: TargetCmp,
+          resolve: {
+            slow: () => {
+              events.push('resolve:start');
+              return resolverDeferred.promise.then((v) => {
+                events.push('resolve:end');
+                return v;
+              });
+            },
+          },
+          resources: () => ({
+            independent: resource({
+              loader: () => {
+                events.push('resources:start');
+                return resourceDeferred.promise.then((v) => {
+                  events.push('resources:end');
+                  return v;
+                });
+              },
+            }),
+          }),
+        },
+      ]);
+
+      const navPromise = harness.navigateByUrl('/parallel');
+      await waitFor(() => {
+        if (!events.includes('resources:start')) {
+          throw new Error('waiting for resource loader to start');
+        }
+      });
+
+      expect(events).toEqual(['resolve:start', 'resources:start']);
+      expect(router.url).not.toBe('/parallel');
+
+      // Resource finishes before resolver settles
+      resourceDeferred.resolve('res-ok');
+      await waitFor(() => {
+        if (!events.includes('resources:end')) {
+          throw new Error('waiting for resource loader to finish');
+        }
+      });
+
+      expect(router.url).not.toBe('/parallel');
+
+      resolverDeferred.resolve('slow-ok');
+      await navPromise;
+      await harness.fixture.whenStable();
+
+      expect(router.url).toBe('/parallel');
+      const route = router.routerState.root.firstChild!;
+      expect(route.snapshot.data['slow']).toBe('slow-ok');
+      expect(route.resources?.['independent']?.value()).toBe('res-ok');
+    });
+
+    it('should unblock resources chaining fastKey without waiting for slowKey on the same route', async () => {
+      const fastDeferred = Promise.withResolvers<string>();
+      const slowDeferred = Promise.withResolvers<string>();
+      const childResourceDeferred = Promise.withResolvers<string>();
+      const events: string[] = [];
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'split',
+          resolve: {
+            fastKey: () => {
+              events.push('fast:start');
+              return fastDeferred.promise.then((v) => {
+                events.push('fast:end');
+                return v;
+              });
+            },
+            slowKey: () => {
+              events.push('slow:start');
+              return slowDeferred.promise.then((v) => {
+                events.push('slow:end');
+                return v;
+              });
+            },
+          },
+          resources: (ctx) => ({
+            ownFastConsumer: resource({
+              params: ({chain}) => chain(ctx.resolve()['fastKey']) as string,
+              loader: async ({params}) => {
+                events.push(`ownConsumer:load:${params}`);
+                return `own:${params}`;
+              },
+            }),
+          }),
+          children: [
+            {
+              path: 'child',
+              component: TargetCmp,
+              resources: (ctx) => ({
+                childFastConsumer: resource({
+                  params: ({chain}) => chain(ctx.resolve()['fastKey']) as string,
+                  loader: ({params}) => {
+                    events.push(`childConsumer:load:${params}`);
+                    return childResourceDeferred.promise;
+                  },
+                }),
+              }),
+            },
+          ],
+        },
+      ]);
+
+      const navPromise = harness.navigateByUrl('/split/child');
+      await waitFor(() => {
+        if (events.length < 2) {
+          throw new Error('waiting for resolvers to start');
+        }
+      });
+      expect(events).toEqual(['fast:start', 'slow:start']);
+
+      // Resolving fastKey unblocks both same-route and child resources while slowKey is still pending
+      fastDeferred.resolve('fast-val');
+      await waitFor(() => {
+        if (
+          !events.includes('ownConsumer:load:fast-val') ||
+          !events.includes('childConsumer:load:fast-val')
+        ) {
+          throw new Error('waiting for chained resources to start loading');
+        }
+      });
+
+      expect(events).toContain('fast:end');
+      expect(events).not.toContain('slow:end');
+      expect(router.url).not.toBe('/split/child');
+
+      childResourceDeferred.resolve('child-done');
+      await timeout();
+      expect(router.url).not.toBe('/split/child');
+
+      slowDeferred.resolve('slow-val');
+      await navPromise;
+      await harness.fixture.whenStable();
+
+      expect(router.url).toBe('/split/child');
+      const parentRoute = router.routerState.root.firstChild!;
+      const childRoute = parentRoute.firstChild!;
+      expect(parentRoute.resources?.['ownFastConsumer']?.value()).toBe('own:fast-val');
+      expect(childRoute.resources?.['childFastConsumer']?.value()).toBe('child-done');
+    });
+
+    it('should destroy in-flight resource injectors when a chained resolver errors, redirects, or completes EMPTY', async () => {
+      const errorDeferred = Promise.withResolvers<string>();
+      const redirectDeferred = Promise.withResolvers<string | RedirectCommand>();
+      const destroyed: string[] = [];
+
+      const makeChainedResources =
+        (label: string): Route['resources'] =>
+        (ctx) => {
+          inject(DestroyRef).onDestroy(() => destroyed.push(label));
+          return {
+            profile: resource({
+              params: ({chain}) => chain(ctx.resolve()['user']) as string,
+              loader: async ({params}) => params,
+            }),
+          };
+        };
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'inflight-error',
+          component: TargetCmp,
+          resolve: {user: () => errorDeferred.promise},
+          resources: makeChainedResources('error'),
+        },
+        {
+          path: 'inflight-redirect',
+          component: TargetCmp,
+          resolve: {user: () => redirectDeferred.promise},
+          resources: makeChainedResources('redirect'),
+        },
+        {
+          path: 'inflight-empty',
+          component: TargetCmp,
+          resolve: {
+            user: () =>
+              new Observable<string>((subscriber) => {
+                const id = setTimeout(() => subscriber.complete(), 10);
+                return () => clearTimeout(id);
+              }),
+          },
+          resources: makeChainedResources('empty'),
+        },
+        {path: 'login', component: TargetCmp},
+      ]);
+
+      const boom = new Error('In-flight resolver exploded');
+      const errNav = harness.navigateByUrl('/inflight-error');
+      await timeout();
+      expect(destroyed).toEqual([]);
+      errorDeferred.reject(boom);
+      await expectAsync(errNav).toBeRejectedWith(boom);
+
+      const redirNav = harness.navigateByUrl('/inflight-redirect');
+      await timeout();
+      expect(destroyed).toEqual(['error']);
+      redirectDeferred.resolve(new RedirectCommand(router.parseUrl('/login')));
+      await redirNav;
+      expect(router.url).toBe('/login');
+
+      await harness.navigateByUrl('/inflight-empty');
+      await harness.fixture.whenStable();
+
+      expect(destroyed).toEqual(['error', 'redirect', 'empty']);
+      expect(router.currentNavigation()).toBeNull();
     });
   });
 });

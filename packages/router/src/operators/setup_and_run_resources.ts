@@ -65,7 +65,7 @@ function shouldInheritResolve(
 function initializeRouteResolve(
   route: ActivatedRoute,
   parentRoute: ActivatedRoute | null,
-  routesWithResolversToRun: Set<ActivatedRouteSnapshot> | undefined,
+  routesWithResolversToRun: Set<ActivatedRouteSnapshot>,
   paramsInheritanceStrategy: ParamsInheritanceStrategy,
   resolveSignals: Map<
     ActivatedRouteSnapshot,
@@ -88,7 +88,7 @@ function initializeRouteResolve(
 
   const ownSignals = (route._ownResolveSignals ??= new Map());
   const ownResources = (route._ownResolveResources ??= {});
-  const willResolve = routesWithResolversToRun?.has(snapshot) ?? false;
+  const willResolve = routesWithResolversToRun.has(snapshot);
   let rollbackMap: Map<string, ResourceSnapshot<unknown>> | undefined;
 
   for (const key of ownKeys) {
@@ -132,16 +132,15 @@ function initializeRouteResolve(
 export function prepareRouteResources(
   transition: NavigationTransition,
   paramsInheritanceStrategy: ParamsInheritanceStrategy,
-  resolversAlreadyRan = false,
 ): void {
   const {targetRouterState} = transition;
   if (!targetRouterState) {
     return;
   }
 
-  const routesWithResolversToRun = resolversAlreadyRan
-    ? undefined
-    : new Set(transition.guards.canActivateChecks.map((check) => check.route));
+  const routesWithResolversToRun = new Set(
+    transition.guards.canActivateChecks.map((check) => check.route),
+  );
   const resolveSignals = new Map<
     ActivatedRouteSnapshot,
     Map<string, WritableSignal<ResourceSnapshot<unknown>>>
@@ -174,9 +173,7 @@ export function prepareRouteResources(
   };
 
   traverse(targetRouterState._root, null);
-  if (!resolversAlreadyRan) {
-    transition.resolveSignals = resolveSignals;
-  }
+  transition.resolveSignals = resolveSignals;
   transition.resolveRollbacks = resolveRollbacks;
 }
 

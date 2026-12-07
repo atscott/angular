@@ -16,7 +16,6 @@ export interface RouterResourcesFeatureImplementation {
   prepareRouteResources?: (
     transition: NavigationTransition,
     paramsInheritanceStrategy: ParamsInheritanceStrategy,
-    resolversAlreadyRan?: boolean,
   ) => void;
   setupAndRunResources(
     abortSignal: AbortSignal,

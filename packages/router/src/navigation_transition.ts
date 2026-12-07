@@ -725,44 +725,15 @@ export class NavigationTransitions {
               }
             }
 
-            // TODO(v23): Run createRouterState and setupAndRunResources in parallel with
-            // resolveData in 3p as well.
-            // g3-only-start
-            // t = createAndSetRouterState(t);
-            // this.routerResourcesFeature?.prepareRouteResources?.(
-            //   t,
-            //   this.paramsInheritanceStrategy,
-            // );
-            // g3-only-end
+            t = createAndSetRouterState(t);
+            this.routerResourcesFeature?.prepareRouteResources?.(t, this.paramsInheritanceStrategy);
 
             const resolve$ = this.resolveTransitionData(t);
-            // g3-only-start
-            // return this.runWithResources(
-            //   t,
-            //   resolve$.pipe(loadComponents(this.configLoader)),
-            //   abortController.signal,
-            // );
-            // g3-only-end
-            // 3p-only-start
-            return resolve$.pipe(
-              map((transition) => {
-                transition = createAndSetRouterState(transition);
-                this.routerResourcesFeature?.prepareRouteResources?.(
-                  transition,
-                  this.paramsInheritanceStrategy,
-                  /* resolversAlreadyRan */ true,
-                );
-                return transition;
-              }),
-              switchMap((transition) =>
-                this.runWithResources(
-                  transition,
-                  of(transition).pipe(loadComponents(this.configLoader)),
-                  abortController.signal,
-                ),
-              ),
+            return this.runWithResources(
+              t,
+              resolve$.pipe(loadComponents(this.configLoader)),
+              abortController.signal,
             );
-            // 3p-only-end
           }),
           tap((t: NavigationTransition) => {
             this.currentNavigation.update((nav) => {
