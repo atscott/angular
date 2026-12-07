@@ -6,7 +6,13 @@
  * found in the LICENSE file at https://angular.dev/license
  */
 
-import {EnvironmentInjector, ProviderToken, runInInjectionContext} from '@angular/core';
+import {
+  EnvironmentInjector,
+  ProviderToken,
+  ResourceSnapshot,
+  runInInjectionContext,
+  WritableSignal,
+} from '@angular/core';
 import {defer, EMPTY, from, MonoTypeOperatorFunction, Observable, of, throwError} from 'rxjs';
 import {catchError, concatMap, first, map, mergeMap, takeLast, tap} from 'rxjs/operators';
 
@@ -22,7 +28,10 @@ import {RouteTitleKey} from '../shared';
 import {getDataKeys, wrapIntoObservable} from '../utils/collection';
 import {getTokenOrFunctionIdentity} from '../utils/preactivation';
 import {isEmptyError} from '../utils/type_guards';
-import {redirectingNavigationError} from '../navigation_canceling_error';
+import {
+  isNavigationCancelingError,
+  redirectingNavigationError,
+} from '../navigation_canceling_error';
 import {DefaultUrlSerializer} from '../url_tree';
 
 export function resolveData(
@@ -31,6 +40,7 @@ export function resolveData(
   return mergeMap((t) => {
     const {
       targetSnapshot,
+      resolveSignals,
       guards: {canActivateChecks},
     } = t;
 
@@ -55,7 +65,12 @@ export function resolveData(
     return from(routesNeedingDataUpdates).pipe(
       concatMap((route) => {
         if (routesWithResolversToRun.has(route)) {
-          return runResolve(route, targetSnapshot!, paramsInheritanceStrategy);
+          return runResolve(
+            route,
+            targetSnapshot!,
+            paramsInheritanceStrategy,
+            resolveSignals?.get(route),
+          );
         } else {
           route.data = getInherited(route, route.parent, paramsInheritanceStrategy).resolve;
           return of(void 0);
@@ -80,6 +95,7 @@ function runResolve(
   futureARS: ActivatedRouteSnapshot,
   futureRSS: RouterStateSnapshot,
   paramsInheritanceStrategy: 'emptyOnly' | 'always',
+  routeResolveSignals?: Map<string, WritableSignal<ResourceSnapshot<unknown>>>,
 ) {
   const config = futureARS.routeConfig;
   const resolve =
@@ -88,7 +104,7 @@ function runResolve(
       : futureARS._resolve;
   return defer(() => {
     futureARS.data = getInherited(futureARS, futureARS.parent, paramsInheritanceStrategy).resolve;
-    return resolveNode(resolve, futureARS, futureRSS).pipe(
+    return resolveNode(resolve, futureARS, futureRSS, routeResolveSignals).pipe(
       map((resolvedData: any) => {
         futureARS._resolvedData = resolvedData;
         futureARS.data = {...futureARS.data, ...resolvedData};
@@ -102,6 +118,7 @@ function resolveNode(
   resolve: ResolveData,
   futureARS: ActivatedRouteSnapshot,
   futureRSS: RouterStateSnapshot,
+  routeResolveSignals?: Map<string, WritableSignal<ResourceSnapshot<unknown>>>,
 ): Observable<any> {
   const keys = getDataKeys(resolve);
   if (keys.length === 0) {
@@ -117,6 +134,21 @@ function resolveNode(
             throw redirectingNavigationError(new DefaultUrlSerializer(), value);
           }
           data[key] = value;
+          if (typeof key === 'string') {
+            routeResolveSignals?.get(key)?.set({status: 'resolved', value});
+          }
+        }),
+        catchError((e: unknown) => {
+          if (
+            typeof key === 'string' &&
+            !isEmptyError(e as Error) &&
+            !isNavigationCancelingError(e) &&
+            !(e instanceof RedirectCommand)
+          ) {
+            const error = e instanceof Error ? e : new Error(String(e), {cause: e});
+            routeResolveSignals?.get(key)?.set({status: 'error', error});
+          }
+          return throwError(e);
         }),
       ),
     ),

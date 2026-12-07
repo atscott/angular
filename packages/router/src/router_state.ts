@@ -9,6 +9,8 @@
 import {
   computed,
   EnvironmentInjector,
+  Resource,
+  ResourceSnapshot,
   signal,
   Signal,
   Type,
@@ -174,6 +176,12 @@ export class ActivatedRoute {
   _ownRawResourcesSignal?: WritableSignal<ResourceResult | undefined>;
   /** @internal */
   _resourceContextSignal?: Signal<ResourceResult>;
+  /** @internal */
+  _ownResolveSignals?: Map<string, WritableSignal<ResourceSnapshot<unknown>>>;
+  /** @internal */
+  _ownResolveResources?: Record<string, Resource<unknown>>;
+  /** @internal */
+  _resolveContextSignal?: Signal<Record<string, Resource<unknown>>>;
 
   // Note for framework developers: Unlike `data` and `params`, the `resources` property
   // is assigned once when the route is first initialized and its reference remains stable
@@ -191,7 +199,7 @@ export class ActivatedRoute {
   _localInjector?: EnvironmentInjector;
   /** @internal */
   readonly pending?: WritableSignal<boolean>;
-  // Note for framework developers: `paramsSignal`, `queryParamsSignal`, and `dataSignal`
+  // Note for framework developers: `paramsSignal`, `queryParamsSignal`, and `_staticDataSignal`
   // do NOT use `{equal: shallowEqual}`. Even though navigations can re-emit structurally
   // identical parameters, we rely on the default strict equality (`===`) so that any consumer
   // depending on the entire object is correctly invalidated. This encourages developers to properly
@@ -209,7 +217,7 @@ export class ActivatedRoute {
   /** @internal */
   readonly fragmentSignal!: Signal<string | null>;
   /** @internal */
-  readonly dataSignal!: Signal<Data>;
+  readonly _staticDataSignal!: Signal<Data>;
 
   /** @internal */
   constructor(
@@ -404,6 +412,8 @@ export class ActivatedRouteSnapshot {
   /** @internal */
   _resolvedData?: Data;
   /** @internal */
+  _staticData: Data;
+  /** @internal */
   _routerState!: RouterStateSnapshot;
   /** @internal */
   _paramMap?: ParamMap;
@@ -466,6 +476,7 @@ export class ActivatedRouteSnapshot {
   ) {
     this.routeConfig = routeConfig;
     this._resolve = resolve;
+    this._staticData = data;
     this._environmentInjector = environmentInjector;
   }
 
@@ -622,8 +633,10 @@ export function initializeActivatedRoute(route: ActivatedRoute): void {
     pendingSignal() || !route.snapshot ? route._futureSnapshot.fragment : route.snapshot.fragment,
   );
 
-  writableRoute.dataSignal = computed(() =>
-    pendingSignal() || !route.snapshot ? route._futureSnapshot.data : route.snapshot.data,
+  writableRoute._staticDataSignal = computed(() =>
+    pendingSignal() || !route.snapshot
+      ? route._futureSnapshot._staticData
+      : route.snapshot._staticData,
   );
 
   writableRoute._setPending = (snapshot: ActivatedRouteSnapshot) => {

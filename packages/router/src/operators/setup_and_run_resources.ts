@@ -14,10 +14,13 @@ import {
   EnvironmentInjector,
   ɵisInParamsFunction as isInParamsFunction,
   Resource,
+  resourceFromSnapshots,
   ResourceParamsStatus,
+  ResourceSnapshot,
   runInInjectionContext,
   ɵRuntimeError as RuntimeError,
   signal,
+  WritableSignal,
 } from '@angular/core';
 import {OperatorFunction, pipe} from 'rxjs';
 import {RuntimeErrorCode} from '../errors';
@@ -29,9 +32,153 @@ import {
   routerResource,
   SOURCE_RESOURCE_SYMBOL,
 } from '../router_resource';
-import {ActivatedRoute, initializeActivatedRoute} from '../router_state';
+import {
+  ActivatedRoute,
+  ActivatedRouteSnapshot,
+  initializeActivatedRoute,
+  ParamsInheritanceStrategy,
+} from '../router_state';
 import {TreeNode} from '../utils/tree';
 import {switchTap} from './switch_tap';
+
+const EMPTY_RESOLVE_SIGNAL = signal<Record<string, Resource<unknown>>>({}).asReadonly();
+
+function shouldInheritResolve(
+  route: ActivatedRouteSnapshot,
+  parent: ActivatedRouteSnapshot | null,
+  paramsInheritanceStrategy: ParamsInheritanceStrategy,
+): boolean {
+  if (parent === null) {
+    return false;
+  }
+  return (
+    paramsInheritanceStrategy === 'always' ||
+    route.routeConfig?.path === '' ||
+    (!parent.component && !parent.routeConfig?.loadComponent)
+  );
+}
+
+/**
+ * Initializes per-key read-only `Resource` handles for `route._futureSnapshot._resolve` and
+ * wires `route._resolveContextSignal` top-down respecting `paramsInheritanceStrategy`.
+ */
+function initializeRouteResolve(
+  route: ActivatedRoute,
+  parentRoute: ActivatedRoute | null,
+  routesWithResolversToRun: Set<ActivatedRouteSnapshot> | undefined,
+  paramsInheritanceStrategy: ParamsInheritanceStrategy,
+  resolveSignals: Map<
+    ActivatedRouteSnapshot,
+    Map<string, WritableSignal<ResourceSnapshot<unknown>>>
+  >,
+  resolveRollbacks: Map<ActivatedRoute, Map<string, ResourceSnapshot<unknown>>>,
+): void {
+  const snapshot = route._futureSnapshot;
+  const parentResolveSignal =
+    parentRoute &&
+    shouldInheritResolve(snapshot, parentRoute._futureSnapshot, paramsInheritanceStrategy)
+      ? parentRoute._resolveContextSignal
+      : undefined;
+
+  const ownKeys = Object.keys(snapshot._resolve);
+  if (ownKeys.length === 0) {
+    route._resolveContextSignal = parentResolveSignal;
+    return;
+  }
+
+  const ownSignals = (route._ownResolveSignals ??= new Map());
+  const ownResources = (route._ownResolveResources ??= {});
+  const willResolve = routesWithResolversToRun?.has(snapshot) ?? false;
+  let rollbackMap: Map<string, ResourceSnapshot<unknown>> | undefined;
+
+  for (const key of ownKeys) {
+    let sig = ownSignals.get(key);
+    if (!sig) {
+      const initialSnapshot: ResourceSnapshot<unknown> = willResolve
+        ? {status: 'loading', value: undefined}
+        : {status: 'resolved', value: snapshot._resolvedData?.[key]};
+      sig = signal<ResourceSnapshot<unknown>>(initialSnapshot);
+      ownSignals.set(key, sig);
+      ownResources[key] = resourceFromSnapshots(sig);
+    } else if (willResolve) {
+      (rollbackMap ??= new Map()).set(key, sig());
+      sig.set({status: 'loading', value: undefined});
+    } else {
+      const resolvedValue = snapshot._resolvedData?.[key];
+      const curr = sig();
+      if (curr.status !== 'resolved' || curr.value !== resolvedValue) {
+        (rollbackMap ??= new Map()).set(key, curr);
+        sig.set({status: 'resolved', value: resolvedValue});
+      }
+    }
+  }
+
+  if (rollbackMap) {
+    resolveRollbacks.set(route, rollbackMap);
+  }
+  if (willResolve) {
+    resolveSignals.set(snapshot, ownSignals);
+  }
+  route._resolveContextSignal ??= computed(() => ({
+    ...parentResolveSignal?.(),
+    ...ownResources,
+  }));
+}
+
+/**
+ * Synchronously initializes `ActivatedRoute` signals, ancestor resource context signals, and
+ * per-key resolver `Resource` handles before `resolveData` and `setupAndRunResources` execute.
+ */
+export function prepareRouteResources(
+  transition: NavigationTransition,
+  paramsInheritanceStrategy: ParamsInheritanceStrategy,
+  resolversAlreadyRan = false,
+): void {
+  const {targetRouterState} = transition;
+  if (!targetRouterState) {
+    return;
+  }
+
+  const routesWithResolversToRun = resolversAlreadyRan
+    ? undefined
+    : new Set(transition.guards.canActivateChecks.map((check) => check.route));
+  const resolveSignals = new Map<
+    ActivatedRouteSnapshot,
+    Map<string, WritableSignal<ResourceSnapshot<unknown>>>
+  >();
+  const resolveRollbacks = new Map<ActivatedRoute, Map<string, ResourceSnapshot<unknown>>>();
+
+  const traverse = (stateNode: TreeNode<ActivatedRoute>, parentRoute: ActivatedRoute | null) => {
+    const route = stateNode.value;
+    if (route) {
+      initializeActivatedRoute(route);
+      if (
+        route.routeConfig?.resources !== undefined ||
+        parentRoute?._resourceContextSignal !== undefined
+      ) {
+        initializeRouteResources(route, parentRoute);
+      }
+      initializeRouteResolve(
+        route,
+        parentRoute,
+        routesWithResolversToRun,
+        paramsInheritanceStrategy,
+        resolveSignals,
+        resolveRollbacks,
+      );
+    }
+
+    for (const childState of stateNode.children) {
+      traverse(childState, route ?? parentRoute);
+    }
+  };
+
+  traverse(targetRouterState._root, null);
+  if (!resolversAlreadyRan) {
+    transition.resolveSignals = resolveSignals;
+  }
+  transition.resolveRollbacks = resolveRollbacks;
+}
 
 /**
  * Initializes `_resourceContextSignal` (backing `ctx.resources` for descendants) on a route.
@@ -185,8 +332,8 @@ async function setupNewRouterResources(
     params: route.paramsSignal,
     queryParams: route.queryParamsSignal,
     fragment: route.fragmentSignal,
-    // TODO(v23): Remove data from ResourceContext (or restrict to static data) in 3p.
-    data: route.dataSignal, // 3p-only
+    data: route._staticDataSignal,
+    resolve: route._resolveContextSignal ?? EMPTY_RESOLVE_SIGNAL,
     resources: parentRoute?._resourceContextSignal ?? signal<ResourceResult>({}).asReadonly(),
   };
 

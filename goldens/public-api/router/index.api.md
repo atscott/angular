@@ -685,6 +685,7 @@ export interface ResourceContext {
     fragment: Signal<string | null>;
     params: Signal<Params>;
     queryParams: Signal<Params>;
+    resolve: Signal<Record<string, Resource<unknown>>>;
     resources: Signal<ResourceResult>;
 }
 

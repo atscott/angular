@@ -29,6 +29,8 @@ import {
   ActivatedRouteSnapshot,
   BaseRouteReuseStrategy,
   DetachedRouteHandle,
+  NavigationCancel,
+  NavigationCancellationCode,
   NavigationError,
   nonBlocking,
   provideRouter,
@@ -45,7 +47,7 @@ import {
   withRouterConfig,
   withRouterResources,
 } from '@angular/router';
-import {of} from 'rxjs';
+import {EMPTY, Observable, of} from 'rxjs';
 import {delay} from 'rxjs/operators';
 import {timeout, useAutoTick} from '../../private/testing/src/utils';
 import {RouterTestingHarness} from '../testing';
@@ -600,7 +602,7 @@ describe('Router resources integration', () => {
   });
 
   describe('Integration with Router Features', () => {
-    it('should work with resolvers', async () => {
+    it('should work with resolvers via ctx.resolve', async () => {
       const {harness, router} = await setupRouter([
         {
           path: 'test',
@@ -609,7 +611,7 @@ describe('Router resources integration', () => {
           resources: (ctx) => ({
             data: nonBlocking(
               resource({
-                params: () => ctx.data(),
+                params: ({chain}) => ({id: chain(ctx.resolve()['id'])}),
                 loader: async ({params}: any) => ({name: `user ${params['id']}`}),
               }),
             ),
@@ -2291,6 +2293,314 @@ describe('Router resources integration', () => {
         expect(getReuseChecks()).toBe(0);
         expect(activeRoute.routeConfig?.data?.['version']).toBe('v1');
       });
+    });
+  });
+
+  describe('Static ctx.data and reactive ctx.resolve handles', () => {
+    it('should keep ctx.data strictly static and exclude resolved data', async () => {
+      let observedStaticData: Record<string, any> | undefined;
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'parent',
+          data: {parentStatic: 'p'},
+          resolve: {parentResolved: () => 'pr'},
+          children: [
+            {
+              path: 'child',
+              component: TargetCmp,
+              data: {childStatic: 'c'},
+              resolve: {childResolved: () => 'cr'},
+              resources: (ctx) => ({
+                item: resource({
+                  params: () => {
+                    observedStaticData = ctx.data();
+                    return observedStaticData['childStatic'];
+                  },
+                  loader: async ({params}) => `loaded:${params}`,
+                }),
+              }),
+            },
+          ],
+        },
+      ]);
+
+      await harness.navigateByUrl('/parent/child');
+
+      expect(observedStaticData).toEqual({parentStatic: 'p', childStatic: 'c'});
+      expect(observedStaticData!['parentResolved']).toBeUndefined();
+      expect(observedStaticData!['childResolved']).toBeUndefined();
+
+      const childRoute = router.routerState.root.firstChild!.firstChild!;
+      expect(childRoute.resources?.['item']?.value()).toBe('loaded:c');
+      expect(childRoute.snapshot.data).toEqual({
+        parentStatic: 'p',
+        parentResolved: 'pr',
+        childStatic: 'c',
+        childResolved: 'cr',
+      });
+    });
+
+    it('should respect paramsInheritanceStrategy emptyOnly for ctx.resolve', async () => {
+      let nonEmptyChildResolveKeys: string[] = [];
+      let emptyChildResolveKeys: string[] = [];
+      let compLessChildResolveKeys: string[] = [];
+
+      const {harness} = await setupRouter(
+        [
+          {
+            path: 'parent',
+            component: ShellCmp,
+            resolve: {user: () => 'alice'},
+            children: [
+              {
+                path: 'details',
+                component: TargetCmp,
+                resources: (ctx) => {
+                  nonEmptyChildResolveKeys = Object.keys(ctx.resolve());
+                  return {};
+                },
+              },
+              {
+                path: '',
+                component: TargetCmp,
+                resources: (ctx) => {
+                  emptyChildResolveKeys = Object.keys(ctx.resolve());
+                  return {};
+                },
+              },
+            ],
+          },
+          {
+            path: 'componentless',
+            resolve: {tenant: () => 'acme'},
+            children: [
+              {
+                path: 'page',
+                component: TargetCmp,
+                resources: (ctx) => {
+                  compLessChildResolveKeys = Object.keys(ctx.resolve());
+                  return {};
+                },
+              },
+            ],
+          },
+        ],
+        withRouterConfig({paramsInheritanceStrategy: 'emptyOnly'}),
+      );
+
+      await harness.navigateByUrl('/parent/details');
+      expect(nonEmptyChildResolveKeys).toEqual([]);
+
+      await harness.navigateByUrl('/parent');
+      expect(emptyChildResolveKeys).toEqual(['user']);
+
+      await harness.navigateByUrl('/componentless/page');
+      expect(compLessChildResolveKeys).toEqual(['tenant']);
+    });
+
+    it('should expose resolvers loaded via Route.loadConfig on ctx.resolve', async () => {
+      const {harness, router} = await setupRouter([
+        {
+          path: 'lazy-config',
+          component: TargetCmp,
+          data: {section: 'docs'},
+          loadConfig: async () => ({
+            resolve: {user: () => 'ada'},
+            resources: (ctx) => ({
+              greeting: resource({
+                params: ({chain}) => ({
+                  section: ctx.data()['section'],
+                  user: chain(ctx.resolve()['user']) as string,
+                }),
+                loader: async ({params}) => `${params.section}:${params.user}`,
+              }),
+            }),
+          }),
+        },
+      ]);
+
+      await harness.navigateByUrl('/lazy-config');
+      await harness.fixture.whenStable();
+
+      const route = router.routerState.root.firstChild!;
+      expect(route.resources?.['greeting']?.value()).toBe('docs:ada');
+    });
+
+    it('should handle route reuse, runGuardsAndResolvers skipping, and resolver rollback cleanly', async () => {
+      let resolveCount = 0;
+      let shouldRejectResolver = false;
+      let shouldRejectResource = false;
+      let userDeferred = Promise.withResolvers<string>();
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'users/:id',
+          component: TargetCmp,
+          runGuardsAndResolvers: 'paramsChange',
+          resolve: {
+            user: (route: ActivatedRouteSnapshot) => {
+              resolveCount++;
+              if (shouldRejectResolver) {
+                return Promise.reject(new Error('Resolver failed'));
+              }
+              return userDeferred.promise.then((prefix) => `${prefix}-${route.params['id']}`);
+            },
+          },
+          resources: (ctx) => ({
+            summary: resource({
+              params: ({chain}) => ({
+                user: chain(ctx.resolve()['user']) as string,
+                tab: ctx.queryParams()['tab'] ?? 'overview',
+              }),
+              loader: async ({params}) => {
+                if (shouldRejectResource) {
+                  throw new Error('Summary resource failed');
+                }
+                return `${params.user}:${params.tab}`;
+              },
+            }),
+          }),
+        },
+      ]);
+
+      // Initial navigation
+      userDeferred.resolve('user');
+      await harness.navigateByUrl('/users/1');
+      await harness.fixture.whenStable();
+      const route = router.routerState.root.firstChild!;
+      expect(resolveCount).toBe(1);
+      expect(route.resources?.['summary']?.value()).toBe('user-1:overview');
+
+      // Query param change: runGuardsAndResolvers: 'paramsChange' skips resolver, resource updates
+      await harness.navigateByUrl('/users/1?tab=settings');
+      await harness.fixture.whenStable();
+      expect(resolveCount).toBe(1);
+      expect(route.resources?.['summary']?.value()).toBe('user-1:settings');
+
+      // Param change that succeeds: resolver re-runs and dependent resource updates
+      userDeferred = Promise.withResolvers<string>();
+      const nav2 = harness.navigateByUrl('/users/2');
+      await timeout();
+      // UI remains frozen on previous value while navigation is in-flight
+      expect(route.resources?.['summary']?.value()).toBe('user-1:settings');
+      expect(route.resources?.['summary']?.isLoading()).toBe(false);
+
+      userDeferred.resolve('user');
+      await nav2;
+      await harness.fixture.whenStable();
+      expect(resolveCount).toBe(2);
+      expect(route.resources?.['summary']?.value()).toBe('user-2:overview');
+
+      // Param change where resolver rejects: handle and resource roll back cleanly
+      shouldRejectResolver = true;
+      await expectAsync(harness.navigateByUrl('/users/3')).toBeRejectedWithError('Resolver failed');
+      await harness.fixture.whenStable();
+      expect(router.url).toBe('/users/2');
+      expect(route.resources?.['summary']?.value()).toBe('user-2:overview');
+      expect(route.resources?.['summary']?.isLoading()).toBe(false);
+
+      // Param change where resolver succeeds but blocking resource rejects:
+      // resolver handle rolls back to the previous resolved value
+      shouldRejectResolver = false;
+      shouldRejectResource = true;
+      userDeferred = Promise.withResolvers<string>();
+      userDeferred.resolve('user');
+      await expectAsync(harness.navigateByUrl('/users/4')).toBeRejectedWithError(
+        'Summary resource failed',
+      );
+      shouldRejectResource = false;
+      await harness.fixture.whenStable();
+      expect(router.url).toBe('/users/2');
+      expect(route.resources?.['summary']?.value()).toBe('user-2:overview');
+      expect(route.resources?.['summary']?.isLoading()).toBe(false);
+    });
+
+    it('should handle resolver error, RedirectCommand, and EMPTY cancellation cleanly', async () => {
+      const boom = new Error('Resolver exploded');
+      const errors: unknown[] = [];
+      const cancelCodes: Array<NavigationCancellationCode | undefined> = [];
+
+      const {harness, router} = await setupRouter([
+        {
+          path: 'error-resolve',
+          component: TargetCmp,
+          resolve: {user: () => Promise.reject(boom)},
+          resources: (ctx) => ({
+            profile: resource({
+              params: ({chain}) => chain(ctx.resolve()['user']) as string,
+              loader: async ({params}) => params,
+            }),
+          }),
+        },
+        {
+          path: 'redirect-resolve',
+          component: TargetCmp,
+          resolve: {user: () => Promise.resolve(new RedirectCommand(router.parseUrl('/login')))},
+          resources: (ctx) => ({
+            profile: resource({
+              params: ({chain}) => chain(ctx.resolve()['user']) as string,
+              loader: async ({params}) => params,
+            }),
+          }),
+        },
+        {
+          path: 'sync-empty-resolve',
+          component: TargetCmp,
+          resolve: {user: () => EMPTY},
+          resources: (ctx) => ({
+            profile: resource({
+              params: ({chain}) => chain(ctx.resolve()['user']) as string,
+              loader: async ({params}) => params,
+            }),
+          }),
+        },
+        {
+          path: 'async-empty-resolve',
+          component: TargetCmp,
+          resolve: {
+            user: () =>
+              new Observable<string>((subscriber) => {
+                const id = setTimeout(() => subscriber.complete(), 10);
+                return () => clearTimeout(id);
+              }),
+          },
+          resources: (ctx) => ({
+            profile: resource({
+              params: ({chain}) => chain(ctx.resolve()['user']) as string,
+              loader: async ({params}) => params,
+            }),
+          }),
+        },
+        {path: 'login', component: TargetCmp},
+      ]);
+
+      const sub = router.events.subscribe((e) => {
+        if (e instanceof NavigationError) {
+          errors.push(e.error);
+        } else if (e instanceof NavigationCancel) {
+          cancelCodes.push(e.code);
+        }
+      });
+
+      await expectAsync(harness.navigateByUrl('/error-resolve')).toBeRejectedWith(boom);
+      expect(errors).toEqual([boom]);
+
+      await harness.navigateByUrl('/redirect-resolve');
+      expect(router.url).toBe('/login');
+
+      await harness.navigateByUrl('/sync-empty-resolve');
+      await harness.navigateByUrl('/async-empty-resolve');
+      await harness.fixture.whenStable();
+
+      expect(cancelCodes).toEqual([
+        NavigationCancellationCode.Redirect,
+        NavigationCancellationCode.NoDataFromResolver,
+        NavigationCancellationCode.NoDataFromResolver,
+      ]);
+      expect(router.currentNavigation()).toBeNull();
+      expect(router.url).toBe('/login');
+      sub.unsubscribe();
     });
   });
 });

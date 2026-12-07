@@ -12,11 +12,13 @@ import {
   EnvironmentInjector,
   inject,
   InjectionToken,
+  ResourceSnapshot,
   runInInjectionContext,
   Service,
   signal,
   Type,
   untracked,
+  WritableSignal,
   ɵWritable as Writable,
 } from '@angular/core';
 import {BehaviorSubject, combineLatest, EMPTY, from, Observable, of, Subject} from 'rxjs';
@@ -343,6 +345,11 @@ export interface NavigationTransition {
   guards: Checks;
   guardsResult: GuardResult | null;
   newlyCreatedRoutes?: Set<ActivatedRoute>;
+  resolveSignals?: Map<
+    ActivatedRouteSnapshot,
+    Map<string, WritableSignal<ResourceSnapshot<unknown>>>
+  >;
+  resolveRollbacks?: Map<ActivatedRoute, Map<string, ResourceSnapshot<unknown>>>;
 
   routesRecognizeHandler: {deferredHandle?: Promise<void>};
   beforeActivateHandler: {deferredHandle?: Promise<void>};
@@ -720,7 +727,13 @@ export class NavigationTransitions {
 
             // TODO(v23): Run createRouterState and setupAndRunResources in parallel with
             // resolveData in 3p as well.
-            // g3-only t = createAndSetRouterState(t);
+            // g3-only-start
+            // t = createAndSetRouterState(t);
+            // this.routerResourcesFeature?.prepareRouteResources?.(
+            //   t,
+            //   this.paramsInheritanceStrategy,
+            // );
+            // g3-only-end
 
             const resolve$ = this.resolveTransitionData(t);
             // g3-only-start
@@ -732,7 +745,15 @@ export class NavigationTransitions {
             // g3-only-end
             // 3p-only-start
             return resolve$.pipe(
-              map((transition) => createAndSetRouterState(transition)),
+              map((transition) => {
+                transition = createAndSetRouterState(transition);
+                this.routerResourcesFeature?.prepareRouteResources?.(
+                  transition,
+                  this.paramsInheritanceStrategy,
+                  /* resolversAlreadyRan */ true,
+                );
+                return transition;
+              }),
               switchMap((transition) =>
                 this.runWithResources(
                   transition,
@@ -1085,8 +1106,16 @@ function rollbackState(t: NavigationTransition, resetFutureSnapshots: boolean): 
     r._localInjector?.destroy();
     r._localInjector = undefined;
   }
-  // Once ActivateRoutes begins advancing route snapshots, rolling back `_futureSnapshot` would
-  // clobber remaining child routes if a synchronous re-entrant navigation supersedes mid-activation.
+  // Once ActivateRoutes begins advancing route snapshots, rolling back `_futureSnapshot` or
+  // resolver snapshots would clobber active routes if a synchronous re-entrant navigation
+  // supersedes mid-activation.
+  if (resetFutureSnapshots) {
+    for (const [route, prevSnapshots] of t.resolveRollbacks ?? []) {
+      for (const [key, prevSnapshot] of prevSnapshots) {
+        route._ownResolveSignals?.get(key)?.set(prevSnapshot);
+      }
+    }
+  }
   resetPendingRoutes(t.targetRouterState, /* isRollback */ resetFutureSnapshots);
 }
 
