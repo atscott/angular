@@ -3661,6 +3661,40 @@ describe('acceptance integration tests', () => {
         'Zero: is even  One: is odd  Two: is even  Three: is odd',
       );
     });
+
+    it('should not apply nested arrow function parameters to outer or sibling scopes', () => {
+      @Component({
+        template: `
+          <div id="outer">{{ (() => [((item) => item)('inner'), item])().join(',') }}</div>
+          <div id="sibling">
+            {{ (() => [((item) => item)('first'), (() => item)()])().join(',') }}
+          </div>
+          <div id="capture">
+            {{ ((prefix) => [((item) => prefix + ':' + item)('inner'), item])('p').join(',') }}
+          </div>
+          <div id="shadow">
+            {{ ((item) => [((item) => item)('inner'), item])('outer').join(',') }}
+          </div>
+        `,
+        changeDetection: ChangeDetectionStrategy.Eager,
+      })
+      class App {
+        item = 'component';
+      }
+
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('#outer').textContent.trim()).toBe(
+        'inner,component',
+      );
+      expect(fixture.nativeElement.querySelector('#sibling').textContent.trim()).toBe(
+        'first,component',
+      );
+      expect(fixture.nativeElement.querySelector('#capture').textContent.trim()).toBe(
+        'p:inner,component',
+      );
+      expect(fixture.nativeElement.querySelector('#shadow').textContent.trim()).toBe('inner,outer');
+    });
   });
 });
 

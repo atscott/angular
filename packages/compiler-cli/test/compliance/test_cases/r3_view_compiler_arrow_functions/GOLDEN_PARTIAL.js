@@ -466,6 +466,41 @@ export declare class TestComp {
 }
 
 /****************************************************************************************************
+ * PARTIAL FILE: arrow_function_nested_parameter_scope.js
+ ****************************************************************************************************/
+import { Component } from '@angular/core';
+import * as i0 from "@angular/core";
+export class TestComp {
+    item = 'component';
+    static ɵfac = i0.ɵɵngDeclareFactory({ minVersion: "12.0.0", version: "0.0.0-PLACEHOLDER", ngImport: i0, type: TestComp, deps: [], target: i0.ɵɵFactoryTarget.Component });
+    static ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "0.0.0-PLACEHOLDER", type: TestComp, isStandalone: true, selector: "ng-component", ngImport: i0, template: `
+    {{ (() => [((item) => item)('inner'), item])() }}
+    {{ (() => [((item) => item)('first'), (() => item)()])() }}
+    {{ ((prefix) => [((item) => prefix + ':' + item)('inner'), item])('p') }}
+  `, isInline: true });
+}
+i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "0.0.0-PLACEHOLDER", ngImport: i0, type: TestComp, decorators: [{
+            type: Component,
+            args: [{
+                    template: `
+    {{ (() => [((item) => item)('inner'), item])() }}
+    {{ (() => [((item) => item)('first'), (() => item)()])() }}
+    {{ ((prefix) => [((item) => prefix + ':' + item)('inner'), item])('p') }}
+  `,
+                }]
+        }] });
+
+/****************************************************************************************************
+ * PARTIAL FILE: arrow_function_nested_parameter_scope.d.ts
+ ****************************************************************************************************/
+import * as i0 from "@angular/core";
+export declare class TestComp {
+    item: string;
+    static ɵfac: i0.ɵɵFactoryDeclaration<TestComp, never>;
+    static ɵcmp: i0.ɵɵComponentDeclaration<TestComp, "ng-component", never, {}, {}, never, never, true, never>;
+}
+
+/****************************************************************************************************
  * PARTIAL FILE: arrow_function_safe_access.js
  ****************************************************************************************************/
 import { Component } from '@angular/core';
