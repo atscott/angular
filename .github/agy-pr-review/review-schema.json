@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AngularExternalPrReview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "handoff_label",
+    "scope_gate",
+    "summary",
+    "inline_comments"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "close_candidate",
+        "changes_requested",
+        "ready_for_maintainer",
+        "needs_human_triage"
+      ]
+    },
+    "handoff_label": {
+      "type": ["string", "null"],
+      "enum": [
+        "ai-review: ready",
+        "ai-review: changes-requested",
+        "ai-review: close-candidate",
+        "ai-review: needs-human",
+        null
+      ]
+    },
+    "scope_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "reason"],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise, public-safe PR review comment body in plain conversational language. No internal Google context, no pleasantries, and no links outside angular.dev or github.com/angular."
+    },
+    "inline_comments": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "body"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Repo-relative file path present in the PR diff."
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Right-side (new file) line number inside a diff hunk for path."
+          },
+          "body": {
+            "type": "string",
+            "description": "1 to 3 plain sentences describing a substantive issue, consequence first."
+          }
+        }
+      }
+    },
+    "maintainer_notes": {
+      "type": "string",
+      "description": "Optional brief notes for workflow summary or dry-run inspection. Never include internal Google paths or confidential details because CI summaries on public repos are public."
+    }
+  }
+}

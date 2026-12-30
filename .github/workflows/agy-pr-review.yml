@@ -1,0 +1,232 @@
+# Prototype workflow for automated external PR pre-review with headless Antigravity CLI (`agy`).
+#
+# Security boundaries:
+# - Never checks out untrusted fork PR code; always checks out trusted `main`.
+# - Preserves GitHub's first-time-contributor approval gate (starts on `workflow_dispatch`;
+#   if enabled automatically later, chain off `workflow_run` from `Pull Request` rather than
+#   unguarded `pull_request_target`).
+# - Installs `agy` BEFORE authenticating to GCP via Workload Identity Federation.
+# - Separates credentials across steps: `fetch` and `publish` receive `GITHUB_TOKEN` (no GCP);
+#   `review` receives GCP ADC (`AGY_ADC_AUTH=true`) and zero GitHub tokens.
+
+name: AGY External PR Pre-Review (Prototype)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to review'
+        required: true
+        type: string
+      dry_run:
+        description: 'Print validated review to step summary without posting to GitHub'
+        required: false
+        default: true
+        type: boolean
+      model:
+        description: 'Optional agy model override (requires --effort)'
+        required: false
+        default: ''
+        type: string
+      effort:
+        description: 'Optional reasoning effort (none, low, medium, high, xhigh)'
+        required: false
+        default: ''
+        type: string
+      include_internal:
+        description: 'Allow dry-run testing on internal/member PRs'
+        required: false
+        default: false
+        type: boolean
+
+  # To turn on automatic pre-review after the dry-run pilot, uncomment this trigger
+  # and ensure first-time contributors still require workflow approval on `Pull Request`.
+  # zizmor: ignore[dangerous-triggers] - {Trigger is safe as workflow does not checkout untrusted code}
+  # workflow_run:
+  #   workflows: ['Pull Request']
+  #   types: [completed]
+
+# Repo-wide concurrency cap bounds concurrent LLM calls and GCP quota usage.
+concurrency:
+  group: agy-pr-review-global
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pre-review:
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       length(github.event.workflow_run.pull_requests) > 0)
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    env:
+      WORK_DIR: ${{ runner.temp }}/agy-pr-review
+      GCP_PROJECT_ID: ${{ vars.AGY_GCP_PROJECT_ID || 'angular-dev-infra' }}
+      RULES_DIR: ${{ runner.temp }}/agy-review-rules
+    steps:
+      - name: Resolve target PR number
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUM="${{ inputs.pr_number }}"
+            DRY_RUN="${{ inputs.dry_run }}"
+            INCLUDE_INTERNAL="${{ inputs.include_internal }}"
+          else
+            PR_NUM="${{ github.event.workflow_run.pull_requests[0].number }}"
+            DRY_RUN="true"
+            INCLUDE_INTERNAL="false"
+          fi
+          if ! [[ "$PR_NUM" =~ ^[0-9]+$ ]]; then
+            echo "Invalid PR number: $PR_NUM" >&2
+            exit 1
+          fi
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "include_internal=$INCLUDE_INTERNAL" >> "$GITHUB_OUTPUT"
+
+      # Always check out trusted base branch, never the untrusted PR head.
+      - name: Checkout trusted base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Optional private repo holding Angular PR evaluation rules.
+      # Falls back to `.github/agy-pr-review/default-rules.md` when unconfigured.
+      - name: Checkout private review rules
+        id: rules
+        if: ${{ vars.AGY_REVIEW_RULES_REPO != '' && secrets.AGY_REVIEW_RULES_TOKEN != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ vars.AGY_REVIEW_RULES_REPO }}
+          token: ${{ secrets.AGY_REVIEW_RULES_TOKEN }}
+          path: .agy-review-rules-checkout
+          persist-credentials: false
+
+      - name: Move review rules outside workspace repo
+        if: ${{ steps.rules.outcome == 'success' }}
+        run: |
+          rm -rf "$RULES_DIR"
+          mv .agy-review-rules-checkout "$RULES_DIR"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+
+      # Stage 1 (GitHub token only, no GCP): fetch PR metadata, diff, and check gate/round cap.
+      - name: Fetch PR context and evaluate gates
+        id: fetch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$WORK_DIR"
+          ARGS=(
+            .github/agy-pr-review/run-review.mjs
+            --stage fetch
+            --repo "${{ github.repository }}"
+            --pr "${{ steps.target.outputs.pr_number }}"
+            --work-dir "$WORK_DIR"
+            --max-rounds "${{ vars.AGY_MAX_ROUNDS || '3' }}"
+          )
+          if [ "${{ steps.target.outputs.include_internal }}" = "true" ]; then
+            ARGS+=(--include-internal)
+          fi
+          node "${ARGS[@]}"
+
+      # Install agy BEFORE authenticating to GCP so credentials are not in env during install.
+      - name: Install Antigravity CLI (agy)
+        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/agy" --version
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.AGY_WIF_PROVIDER }}
+          service_account: ${{ vars.AGY_SERVICE_ACCOUNT }}
+
+      # Workaround for b/546143484: ensure quota_project_id is present in the ADC JSON file.
+      - name: Ensure quota_project_id is set in ADC credentials
+        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+            const project = process.env.GCP_PROJECT_ID;
+            if (!credsPath || !project || !fs.existsSync(credsPath)) {
+              throw new Error("Missing GOOGLE_APPLICATION_CREDENTIALS or GCP_PROJECT_ID");
+            }
+            const data = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+            if (!data.quota_project_id) {
+              data.quota_project_id = project;
+              fs.writeFileSync(credsPath, JSON.stringify(data, null, 2) + "\n", {mode: 0o600});
+            }
+          '
+
+      # Stage 2 (GCP ADC only, ZERO GitHub tokens): run headless read-only agy review.
+      - name: Run headless agy PR review
+        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        env:
+          AGY_ADC_AUTH: 'true'
+          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ env.GCP_PROJECT_ID }}
+          AGY_MODEL: ${{ inputs.model || vars.AGY_MODEL || '' }}
+          AGY_EFFORT: ${{ inputs.effort || vars.AGY_EFFORT || '' }}
+        run: |
+          ARGS=(
+            .github/agy-pr-review/run-review.mjs
+            --stage review
+            --repo "${{ github.repository }}"
+            --pr "${{ steps.target.outputs.pr_number }}"
+            --work-dir "$WORK_DIR"
+            --repo-dir "$GITHUB_WORKSPACE"
+          )
+          if [ -n "$AGY_MODEL" ]; then
+            ARGS+=(--model "$AGY_MODEL")
+          fi
+          if [ -n "$AGY_EFFORT" ]; then
+            ARGS+=(--effort "$AGY_EFFORT")
+          fi
+          if [ -d "$RULES_DIR" ]; then
+            ARGS+=(--rules-dir "$RULES_DIR")
+          fi
+          node "${ARGS[@]}"
+
+      # Stage 3 (GitHub token only, GCP creds unset): validate JSON, sanitize output, publish.
+      - name: Validate review and publish (or dry-run summary)
+        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOOGLE_APPLICATION_CREDENTIALS: ''
+          AGY_ADC_AUTH: ''
+        run: |
+          ARGS=(
+            .github/agy-pr-review/run-review.mjs
+            --stage publish
+            --repo "${{ github.repository }}"
+            --pr "${{ steps.target.outputs.pr_number }}"
+            --work-dir "$WORK_DIR"
+          )
+          if [ "${{ steps.target.outputs.dry_run }}" = "true" ]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--post)
+          fi
+          node "${ARGS[@]}"
