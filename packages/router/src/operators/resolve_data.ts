@@ -22,6 +22,7 @@ import {
 import {RouteTitleKey} from '../shared';
 import {getDataKeys, wrapIntoObservable} from '../utils/collection';
 import {getTokenOrFunctionIdentity} from '../utils/preactivation';
+import {takeUntilAbort} from '../utils/abort_signal_to_observable';
 import {isEmptyError} from '../utils/type_guards';
 import {redirectingNavigationError} from '../navigation_canceling_error';
 import {DefaultUrlSerializer} from '../url_tree';
@@ -42,45 +43,91 @@ export function resolveData(
     // preserve the correct order that the resolvers should run in.
     // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Set#description
     const routesWithResolversToRun = new Set(canActivateChecks.map((check) => check.route));
-    const routesNeedingDataUpdates = new Set<ActivatedRouteSnapshot>();
-    for (const route of routesWithResolversToRun) {
-      if (routesNeedingDataUpdates.has(route)) {
-        continue;
-      }
-      // All children under the route with a resolver to run need to recompute inherited data.
-      for (const newRoute of flattenRouteTree(route)) {
-        routesNeedingDataUpdates.add(newRoute);
-        if (
-          routesWithResolversToRun.has(newRoute) ||
-          (newRoute.parent?._resolvingData !== undefined &&
-            inheritsParentData(newRoute, newRoute.parent, paramsInheritanceStrategy))
-        ) {
-          newRoute._resolvingData = signal(true);
-        }
+    return resolveRoutes(targetSnapshot!, routesWithResolversToRun, paramsInheritanceStrategy).pipe(
+      map(() => t),
+    );
+  });
+}
+
+function resolveRoutes(
+  targetSnapshot: RouterStateSnapshot,
+  routesWithResolversToRun: Set<ActivatedRouteSnapshot>,
+  paramsInheritanceStrategy: 'emptyOnly' | 'always',
+): Observable<true> {
+  const routesNeedingDataUpdates = new Set<ActivatedRouteSnapshot>();
+  for (const route of routesWithResolversToRun) {
+    if (routesNeedingDataUpdates.has(route)) {
+      continue;
+    }
+    // All children under the route with a resolver to run need to recompute inherited data.
+    for (const newRoute of flattenRouteTree(route)) {
+      routesNeedingDataUpdates.add(newRoute);
+      if (
+        routesWithResolversToRun.has(newRoute) ||
+        (newRoute.parent?._resolvingData !== undefined &&
+          inheritsParentData(newRoute, newRoute.parent, paramsInheritanceStrategy))
+      ) {
+        newRoute._resolvingData = signal(true);
       }
     }
-    let routesProcessed = 0;
-    return from(routesNeedingDataUpdates).pipe(
-      concatMap((route) => {
-        if (routesWithResolversToRun.has(route)) {
-          return runResolve(route, targetSnapshot!, paramsInheritanceStrategy);
-        } else {
-          route.data = getInherited(route, route.parent, paramsInheritanceStrategy).resolve;
-          route._resolvingData?.set(false);
-          return of(void 0);
-        }
-      }),
-      tap(() => routesProcessed++),
-      takeLast(1),
-      mergeMap((_) => (routesProcessed === routesNeedingDataUpdates.size ? of(t) : EMPTY)),
-    );
+  }
+  let routesProcessed = 0;
+  return from(routesNeedingDataUpdates).pipe(
+    concatMap((route) => {
+      if (routesWithResolversToRun.has(route)) {
+        return runResolve(route, targetSnapshot, paramsInheritanceStrategy);
+      } else {
+        route.data = getInherited(route, route.parent, paramsInheritanceStrategy).resolve;
+        route._resolvingData?.set(false);
+        return of(void 0);
+      }
+    }),
+    tap(() => routesProcessed++),
+    takeLast(1),
+    mergeMap((_) =>
+      routesProcessed === routesNeedingDataUpdates.size ? of(true as const) : EMPTY,
+    ),
+  );
+}
+
+/**
+ * Resolves data for the non-reused routes in a preloaded snapshot tree.
+ *
+ * Sets `_resolvingData` synchronously before returning so concurrent `preloadResources` execution
+ * keeps resources reading `ctx.data()` in `ResourceParamsStatus.LOADING` until resolvers settle.
+ *
+ * Returns `false` if resolution was aborted or cancelled by a resolver completing without emitting.
+ */
+export function resolvePreloadData(
+  targetSnapshot: RouterStateSnapshot,
+  routesWithResolversToRun: Set<ActivatedRouteSnapshot>,
+  paramsInheritanceStrategy: 'emptyOnly' | 'always',
+  abortSignal: AbortSignal,
+): Promise<boolean> {
+  if (routesWithResolversToRun.size === 0 || abortSignal.aborted) {
+    return Promise.resolve(!abortSignal.aborted);
+  }
+  const resolved$ = resolveRoutes(
+    targetSnapshot,
+    routesWithResolversToRun,
+    paramsInheritanceStrategy,
+  );
+  return new Promise<boolean>((resolve, reject) => {
+    let completedWithValue = false;
+    resolved$.pipe(takeUntilAbort(abortSignal)).subscribe({
+      next: () => {
+        completedWithValue = true;
+      },
+      error: (err) => reject(err),
+      complete: () => resolve(completedWithValue),
+    });
   });
 }
 
 /**
  *  Returns the `ActivatedRouteSnapshot` tree as an array, using DFS to traverse the route tree.
  */
-function flattenRouteTree(route: ActivatedRouteSnapshot): ActivatedRouteSnapshot[] {
+export function flattenRouteTree(route: ActivatedRouteSnapshot): ActivatedRouteSnapshot[] {
   const descendants = route.children.map((child) => flattenRouteTree(child)).flat();
   return [route, ...descendants];
 }

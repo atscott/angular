@@ -59,9 +59,10 @@ export function matchWithChecks(
   urlSerializer: UrlSerializer,
   createSnapshot: (result: MatchResult) => ActivatedRouteSnapshot,
   abortSignal: AbortSignal,
+  skipCanMatch = false,
 ): Observable<MatchResult> {
   const result = match(segmentGroup, route, segments);
-  if (!result.matched || !route.canMatch || route.canMatch.length === 0) {
+  if (!result.matched || skipCanMatch || !route.canMatch || route.canMatch.length === 0) {
     return of(result);
   }
 

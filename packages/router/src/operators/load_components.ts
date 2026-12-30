@@ -11,8 +11,38 @@ import {switchMap} from 'rxjs/operators';
 
 import type {NavigationTransition} from '../navigation_transition';
 import {RouterConfigLoader} from '../router_config_loader';
-import {ActivatedRoute} from '../router_state';
+import {ActivatedRoute, ActivatedRouteSnapshot} from '../router_state';
 import {TreeNode} from '../utils/tree';
+
+export function loadSnapshotComponents(
+  root: ActivatedRouteSnapshot,
+  configLoader: RouterConfigLoader,
+): Promise<void> | void {
+  const loaders: Array<Promise<void>> = [];
+
+  function collect(route: ActivatedRouteSnapshot): void {
+    if (route.routeConfig?._loadedComponent) {
+      route.component = route.routeConfig._loadedComponent;
+    } else if (route.routeConfig?.loadComponent) {
+      loaders.push(
+        configLoader
+          .loadComponent(route._environmentInjector, route.routeConfig)
+          .then((loadedComponent) => {
+            route.component = loadedComponent;
+          }),
+      );
+    }
+    for (const child of route.children) {
+      collect(child);
+    }
+  }
+
+  collect(root);
+  if (loaders.length === 0) {
+    return;
+  }
+  return Promise.all(loaders).then(() => {});
+}
 
 export function loadComponents(
   configLoader: RouterConfigLoader,

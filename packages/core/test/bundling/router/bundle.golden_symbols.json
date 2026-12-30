@@ -1049,6 +1049,7 @@
       "resolveElement",
       "resolveForwardRef",
       "resolveNode",
+      "resolveRoutes",
       "retrieveHydrationInfo",
       "rollbackState",
       "rootRoute",

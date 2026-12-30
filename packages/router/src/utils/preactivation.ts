@@ -173,7 +173,7 @@ function getRouteGuards(
   return checks;
 }
 
-function shouldRunGuardsAndResolvers(
+export function shouldRunGuardsAndResolvers(
   curr: ActivatedRouteSnapshot,
   future: ActivatedRouteSnapshot,
   mode: RunGuardsAndResolvers | undefined,

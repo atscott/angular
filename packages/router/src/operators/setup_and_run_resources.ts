@@ -19,16 +19,23 @@ import {
   signal,
 } from '@angular/core';
 import {OperatorFunction, pipe} from 'rxjs';
+import {createRouterState} from '../create_router_state';
 import {RuntimeErrorCode} from '../errors';
 import {ResourceContext, ResourceResult, Route} from '../models';
 import {NavigationTransition} from '../navigation_transition';
+import {RouteReuseStrategy} from '../route_reuse_strategy';
 import {
   BLOCKING_SYMBOL,
   InternalRouterResource,
   routerResource,
   SOURCE_RESOURCE_SYMBOL,
 } from '../router_resource';
-import {ActivatedRoute, initializeActivatedRoute} from '../router_state';
+import {
+  ActivatedRoute,
+  ActivatedRouteSnapshot,
+  initializeActivatedRoute,
+  RouterStateSnapshot,
+} from '../router_state';
 import {TreeNode} from '../utils/tree';
 import {switchTap} from './switch_tap';
 
@@ -157,12 +164,12 @@ function processRoute(
   }
 }
 
-async function setupNewRouterResources(
+async function invokeResourcesFn(
   route: ActivatedRoute,
   parentRoute: ActivatedRoute | null,
   resourcesFn: NonNullable<Route['resources']>,
   abortSignal: AbortSignal,
-) {
+): Promise<{childInjector: EnvironmentInjector; resourceResult: ResourceResult} | null> {
   const parentInjector = route._futureSnapshot._environmentInjector;
 
   let childInjector = route._localInjector;
@@ -196,25 +203,44 @@ async function setupNewRouterResources(
     }
     throw error;
   }
-  if (abortSignal.aborted) return;
+  if (abortSignal.aborted || childInjector.destroyed) return null;
   if (!resourceResult) {
     route._ownRawResourcesSignal?.set({});
-    return;
+    return null;
   }
 
-  const wrappedResult: ResourceResult = {};
-  runInInjectionContext(childInjector, () => {
+  if (typeof ngDevMode === 'undefined' || ngDevMode) {
     for (const [key, res] of Object.entries(resourceResult)) {
       if (
-        (typeof ngDevMode === 'undefined' || ngDevMode) &&
-        (!res ||
-          typeof res !== 'object' ||
-          typeof (res as Partial<Resource<unknown>>).snapshot !== 'function')
+        !res ||
+        typeof res !== 'object' ||
+        typeof (res as Partial<Resource<unknown>>).snapshot !== 'function'
       ) {
         throw new Error(
           `Invalid resource returned for key "${key}". Expected a Resource, but got ${res === null ? 'null' : typeof res}.`,
         );
       }
+    }
+  }
+
+  return {childInjector, resourceResult};
+}
+
+async function setupNewRouterResources(
+  route: ActivatedRoute,
+  parentRoute: ActivatedRoute | null,
+  resourcesFn: NonNullable<Route['resources']>,
+  abortSignal: AbortSignal,
+) {
+  const result = await invokeResourcesFn(route, parentRoute, resourcesFn, abortSignal);
+  if (!result) {
+    return;
+  }
+
+  const {childInjector, resourceResult} = result;
+  const wrappedResult: ResourceResult = {};
+  runInInjectionContext(childInjector, () => {
+    for (const [key, res] of Object.entries(resourceResult)) {
       wrappedResult[key] = routerResource(res);
     }
   });
@@ -262,12 +288,15 @@ function setupBlocking(
 }
 
 function waitForResource(
-  resource: InternalRouterResource,
+  resource: InternalRouterResource | Resource<unknown>,
   injector: EnvironmentInjector,
   abortSignal: AbortSignal,
 ): Promise<void> {
+  if (abortSignal.aborted) {
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve, reject) => {
-    const underlyingRes = resource[SOURCE_RESOURCE_SYMBOL];
+    const underlyingRes = (resource as InternalRouterResource)[SOURCE_RESOURCE_SYMBOL] ?? resource;
     let isDestroyed = false;
     let blockingEffect: EffectRef | undefined;
     let unregisterDestroy: (() => void) | undefined;
@@ -302,4 +331,115 @@ function waitForResource(
       {injector, manualCleanup: true},
     );
   });
+}
+
+/**
+ * A `RouteReuseStrategy` that never reuses, stores, or retrieves routes.
+ *
+ * Preloading must not interact with the routes of the live application: retrieving a stored
+ * `DetachedRouteHandle` or reusing a live `ActivatedRoute` via `createRouterState` would mark real
+ * `ActivatedRoute`s as pending, replace children on stored handles, or mutate live route state.
+ */
+const NO_REUSE_STRATEGY: RouteReuseStrategy = {
+  shouldDetach: () => false,
+  store: () => {},
+  shouldAttach: () => false,
+  retrieve: () => null,
+  shouldReuseRoute: () => false,
+};
+
+/**
+ * Preloads resources for routes in a snapshot tree using throwaway transient injectors.
+ *
+ * Unchanged reused active routes (provided in `reusedLiveRoutes`) are skipped: their live
+ * `_resourceContextSignal` is forwarded read-only so newly entering child routes can still read
+ * ancestor resources via `ctx.resources()` without mutating or re-fetching the live route.
+ *
+ * Preloaded resources are kept unwrapped (avoiding `routerResource()`'s `router.events`
+ * subscriptions), awaited for both blocking and non-blocking resources so in-flight requests are
+ * not aborted prematurely, and destroyed in `finally` once settled or aborted.
+ */
+export async function preloadResources(
+  snapshot: RouterStateSnapshot,
+  abortSignal: AbortSignal,
+  reusedLiveRoutes?: Map<ActivatedRouteSnapshot, ActivatedRoute>,
+): Promise<void> {
+  if (abortSignal.aborted) {
+    return;
+  }
+
+  const {newlyCreatedRoutes, state} = createRouterState(NO_REUSE_STRATEGY, snapshot);
+  const resourceSetupPromises: Array<Promise<void>> = [];
+  const createdResources: Array<{
+    childInjector: EnvironmentInjector;
+    resourceResult: ResourceResult;
+  }> = [];
+
+  try {
+    const traverse = (stateNode: TreeNode<ActivatedRoute>, parentRoute: ActivatedRoute | null) => {
+      const route = stateNode.value;
+      if (route) {
+        const liveRoute = reusedLiveRoutes?.get(route._futureSnapshot);
+        if (liveRoute) {
+          // Reuse the live ancestor's `_resourceContextSignal` read-only without mutating it or
+          // re-running its resources.
+          route._resourceContextSignal = liveRoute._resourceContextSignal;
+        } else {
+          initializeActivatedRoute(route);
+          if (
+            route.routeConfig?.resources !== undefined ||
+            parentRoute?._resourceContextSignal !== undefined
+          ) {
+            initializeRouteResources(route, parentRoute);
+          }
+          const resourcesFn = route.routeConfig?.resources;
+          if (resourcesFn) {
+            resourceSetupPromises.push(
+              invokeResourcesFn(route, parentRoute, resourcesFn, abortSignal).then((result) => {
+                if (!result) {
+                  return;
+                }
+                createdResources.push(result);
+                route._ownRawResourcesSignal?.set(result.resourceResult);
+              }),
+            );
+          }
+        }
+      }
+
+      for (const childState of stateNode.children) {
+        traverse(childState, route ?? parentRoute);
+      }
+    };
+
+    traverse(state._root, null);
+
+    await Promise.all(resourceSetupPromises);
+    if (abortSignal.aborted) {
+      return;
+    }
+
+    const settlePromises: Array<Promise<void>> = [];
+    for (const {childInjector, resourceResult} of createdResources) {
+      for (const res of Object.values(resourceResult)) {
+        const isBlocking = (res as InternalRouterResource)[BLOCKING_SYMBOL] !== false;
+        let promise = waitForResource(res, childInjector, abortSignal);
+        if (!isBlocking) {
+          // A failing non-blocking resource must not fail the preload.
+          promise = promise.catch(() => {});
+        } else {
+          // Mark as handled in case another resource fails before `Promise.all` observes it.
+          promise.catch(() => {});
+        }
+        settlePromises.push(promise);
+      }
+    }
+
+    await Promise.all(settlePromises);
+  } finally {
+    for (const route of newlyCreatedRoutes) {
+      route._localInjector?.destroy();
+      route._localInjector = undefined;
+    }
+  }
 }

@@ -60,6 +60,15 @@ class NoMatch {
   constructor(public segmentGroup: UrlSegmentGroup | null = null) {}
 }
 
+export interface RecognizePreloadOptions {
+  /** Skip deprecated `canLoad` guards when loading lazy child configs. */
+  skipCanLoad?: boolean;
+  /** Skip `canMatch` guards and match purely by URL structure. */
+  skipCanMatch?: boolean;
+  /** Whether to create `Route.providers` injectors for matched routes. Defaults to `true`. */
+  hydrateInjectors?: boolean;
+}
+
 export async function recognize(
   injector: EnvironmentInjector,
   configLoader: RouterConfigLoader,
@@ -70,6 +79,7 @@ export async function recognize(
   paramsInheritanceStrategy: ParamsInheritanceStrategy,
   abortSignal: AbortSignal,
   componentLoadStrategy?: ComponentLoadStrategy,
+  preloadOptions?: RecognizePreloadOptions,
 ): Promise<{state: RouterStateSnapshot; tree: UrlTree}> {
   return new Recognizer(
     injector,
@@ -81,10 +91,11 @@ export async function recognize(
     urlSerializer,
     abortSignal,
     componentLoadStrategy,
+    preloadOptions,
   ).recognize();
 }
 
-const MAX_ALLOWED_REDIRECTS = 31;
+export const MAX_ALLOWED_REDIRECTS = 31;
 
 export class Recognizer {
   private applyRedirects: ApplyRedirects;
@@ -100,6 +111,10 @@ export class Recognizer {
   /** Shared by every snapshot: query params belong to the URL, not to any one route. */
   private queryParams: Params;
 
+  private readonly skipCanLoad: boolean;
+  private readonly skipCanMatch: boolean;
+  private readonly hydrateInjectors: boolean;
+
   constructor(
     private injector: EnvironmentInjector,
     private configLoader: RouterConfigLoader,
@@ -110,9 +125,13 @@ export class Recognizer {
     private readonly urlSerializer: UrlSerializer,
     private readonly abortSignal: AbortSignal,
     private readonly componentLoadStrategy?: ComponentLoadStrategy | undefined,
+    preloadOptions?: RecognizePreloadOptions,
   ) {
     this.applyRedirects = new ApplyRedirects(this.urlSerializer, this.urlTree);
     this.queryParams = Object.freeze({...this.urlTree.queryParams});
+    this.skipCanLoad = preloadOptions?.skipCanLoad ?? false;
+    this.skipCanMatch = preloadOptions?.skipCanMatch ?? false;
+    this.hydrateInjectors = preloadOptions?.hydrateInjectors ?? true;
   }
 
   private noMatchError(e: NoMatch): RuntimeError<RuntimeErrorCode.NO_MATCH> {
@@ -464,7 +483,8 @@ export class Recognizer {
     }
 
     const parentDeferred = this.deferredInjectors.get(parentRoute);
-    const deferInjector = Boolean(parentDeferred) || hasUnloadedConfig(route);
+    const deferInjector =
+      !this.hydrateInjectors || Boolean(parentDeferred) || hasUnloadedConfig(route);
 
     const createSnapshot = (result: MatchResult) =>
       this.createSnapshot(injector, route, result.consumedSegments, result.parameters, parentRoute);
@@ -479,6 +499,7 @@ export class Recognizer {
         this.urlSerializer,
         createSnapshot,
         this.abortSignal,
+        this.skipCanMatch,
       ),
     );
     if (route.path === '**') {
@@ -497,7 +518,9 @@ export class Recognizer {
     // until `loadConfigsAndHydrateTree` so child injectors inherit lazy ancestor providers.
     let deferred: DeferredInjector | undefined;
     if (deferInjector) {
-      this.hadUnloadedConfig = true;
+      if (hasUnloadedConfig(route)) {
+        this.hadUnloadedConfig = true;
+      }
       deferred = parentDeferred
         ? {baseInjector: parentDeferred.baseInjector, routes: [...parentDeferred.routes, route]}
         : {baseInjector: injector, routes: [route]};
@@ -602,9 +625,11 @@ export class Recognizer {
     if (this.abortSignal.aborted) {
       throw new Error(this.abortSignal.reason);
     }
-    const shouldLoadResult = await firstValueFrom(
-      runCanLoadGuards(injector, route, segments, this.urlSerializer, this.abortSignal),
-    );
+    const shouldLoadResult = this.skipCanLoad
+      ? true
+      : await firstValueFrom(
+          runCanLoadGuards(injector, route, segments, this.urlSerializer, this.abortSignal),
+        );
     if (shouldLoadResult) {
       const cfg = await this.configLoader.loadChildren(
         injector,
@@ -661,6 +686,10 @@ export class Recognizer {
       if (this.abortSignal.aborted) {
         throw new Error(this.abortSignal.reason);
       }
+    }
+
+    if (!this.hydrateInjectors) {
+      return;
     }
 
     const hydrate = (node: TreeNode<ActivatedRouteSnapshot>, injector: EnvironmentInjector) => {

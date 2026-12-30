@@ -10,12 +10,17 @@ import {ComponentRef, EffectRef, InjectionToken} from '@angular/core';
 import {OperatorFunction} from 'rxjs';
 import type {NavigationTransition} from './navigation_transition';
 
-import type {ActivatedRoute} from './router_state';
+import type {ActivatedRoute, ActivatedRouteSnapshot, RouterStateSnapshot} from './router_state';
 
 export interface RouterResourcesFeatureImplementation {
   setupAndRunResources(
     abortSignal: AbortSignal,
   ): OperatorFunction<NavigationTransition, NavigationTransition>;
+  preloadResources?: (
+    snapshot: RouterStateSnapshot,
+    abortSignal: AbortSignal,
+    reusedLiveRoutes?: Map<ActivatedRouteSnapshot, ActivatedRoute>,
+  ) => Promise<void>;
   createResourceOutletBindingEffects?: (
     componentRef: ComponentRef<unknown>,
     route: ActivatedRoute,

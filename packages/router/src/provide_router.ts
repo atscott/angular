@@ -40,7 +40,7 @@ import {INPUT_BINDER, RoutedComponentInputBinder} from './directives/router_outl
 import {Event, NavigationError, stringifyEvent} from './events';
 import {RedirectCommand, Routes} from './models';
 import {NAVIGATION_ERROR_HANDLER, NavigationTransitions} from './navigation_transition';
-import {setupAndRunResources} from './operators/setup_and_run_resources';
+import {preloadResources, setupAndRunResources} from './operators/setup_and_run_resources';
 import {ROUTE_INJECTOR_CLEANUP, routeInjectorCleanup} from './route_injector_cleanup';
 import {Router} from './router';
 import {
@@ -945,6 +945,7 @@ export function withRouterResources(): RouterResourcesFeature {
       provide: ROUTER_RESOURCES_FEATURE,
       useValue: {
         setupAndRunResources,
+        preloadResources,
         createResourceOutletBindingEffects,
       },
     },
