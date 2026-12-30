@@ -34,14 +34,19 @@ node --test .github/agy-pr-review/validate-and-post.test.mjs
 
 ## Required GitHub repository configuration (CI)
 
-Set these repository variables before running the workflow via `workflow_dispatch`:
+Set this repository secret before running the workflow via `workflow_dispatch`:
 
-- `AGY_GCP_PROJECT_ID`: `angular-dev-infra`
-- `AGY_WIF_PROVIDER`: `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github-actions/providers/angular-angular`
-- `AGY_SERVICE_ACCOUNT`: `agy-pr-reviewer@angular-dev-infra.iam.gserviceaccount.com`
-- `AGY_MODEL` (optional): model slug (defaults to CLI default when unset)
-- `AGY_EFFORT` (optional): `low`, `medium` (default), or `high`
-- `AGY_MAX_ROUNDS` (optional): per-PR automated review cap (default `3`)
+- Secret `AGY_GCP_SA_KEY`: 90-day rotating JSON key for the dedicated
+  `agy-pr-reviewer` GCP service account (with only `roles/aiplatform.user`,
+  `roles/cloudaicompanion.user`, and `roles/serviceusage.serviceUsageConsumer`).
+
+Optional repository variables:
+
+- `AGY_GCP_PROJECT_ID`: GCP project ID override (defaults to `project_id` in
+  `AGY_GCP_SA_KEY`)
+- `AGY_MODEL`: model slug (defaults to CLI default when unset)
+- `AGY_EFFORT`: `low`, `medium`, or `high` (only when supported by `AGY_MODEL`)
+- `AGY_MAX_ROUNDS`: per-PR automated review cap (default `3`)
 
 Optional private review-rules repository:
 

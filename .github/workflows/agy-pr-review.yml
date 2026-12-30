@@ -5,9 +5,10 @@
 # - Preserves GitHub's first-time-contributor approval gate (starts on `workflow_dispatch`;
 #   if enabled automatically later, chain off `workflow_run` from `Pull Request` rather than
 #   unguarded `pull_request_target`).
-# - Installs `agy` BEFORE authenticating to GCP via Workload Identity Federation.
+# - Installs `agy` BEFORE writing GCP credentials to disk.
 # - Separates credentials across steps: `fetch` and `publish` receive `GITHUB_TOKEN` (no GCP);
-#   `review` receives GCP ADC (`AGY_ADC_AUTH=true`) and zero GitHub tokens.
+#   `review` receives GCP ADC (`AGY_ADC_AUTH=true`) from a 90-day rotating SA key and zero
+#   GitHub tokens, and the temp credential file is deleted immediately after `review`.
 
 name: AGY External PR Pre-Review (Prototype)
 
@@ -70,11 +71,11 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-      id-token: write
       actions: read
     env:
       WORK_DIR: ${{ runner.temp }}/agy-pr-review
-      GCP_PROJECT_ID: ${{ vars.AGY_GCP_PROJECT_ID || 'angular-dev-infra' }}
+      ADC_PATH: ${{ runner.temp }}/agy-adc.json
+      GCP_PROJECT_ID: ${{ vars.AGY_GCP_PROJECT_ID || '' }}
       RULES_DIR: ${{ runner.temp }}/agy-review-rules
     steps:
       - name: Resolve target PR number
@@ -155,30 +156,30 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/agy" --version
 
-      - name: Authenticate to Google Cloud via Workload Identity Federation
+      # Write 90-day rotating SA key to a 0600 temp file and ensure quota_project_id is set (b/546143484).
+      - name: Prepare GCP ADC credentials
+        id: gcp_auth
         if: ${{ steps.fetch.outputs.should_review == 'true' }}
-        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
-        with:
-          project_id: ${{ env.GCP_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.AGY_WIF_PROVIDER }}
-          service_account: ${{ vars.AGY_SERVICE_ACCOUNT }}
-
-      # Workaround for b/546143484: ensure quota_project_id is present in the ADC JSON file.
-      - name: Ensure quota_project_id is set in ADC credentials
-        if: ${{ steps.fetch.outputs.should_review == 'true' }}
+        env:
+          AGY_GCP_SA_KEY: ${{ secrets.AGY_GCP_SA_KEY }}
         run: |
           node -e '
             const fs = require("node:fs");
-            const credsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
-            const project = process.env.GCP_PROJECT_ID;
-            if (!credsPath || !project || !fs.existsSync(credsPath)) {
-              throw new Error("Missing GOOGLE_APPLICATION_CREDENTIALS or GCP_PROJECT_ID");
+            const raw = process.env.AGY_GCP_SA_KEY;
+            const outPath = process.env.ADC_PATH;
+            if (!raw || !raw.trim()) {
+              throw new Error("Missing AGY_GCP_SA_KEY secret");
             }
-            const data = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+            const data = JSON.parse(raw);
+            const project = process.env.GCP_PROJECT_ID || data.quota_project_id || data.project_id;
+            if (!project) {
+              throw new Error("Unable to determine GCP project ID from AGY_GCP_PROJECT_ID or SA key");
+            }
             if (!data.quota_project_id) {
               data.quota_project_id = project;
-              fs.writeFileSync(credsPath, JSON.stringify(data, null, 2) + "\n", {mode: 0o600});
             }
+            fs.writeFileSync(outPath, JSON.stringify(data, null, 2) + "\n", {mode: 0o600});
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `project_id=${project}\n`);
           '
 
       # Stage 2 (GCP ADC only, ZERO GitHub tokens): run headless read-only agy review.
@@ -186,7 +187,8 @@ jobs:
         if: ${{ steps.fetch.outputs.should_review == 'true' }}
         env:
           AGY_ADC_AUTH: 'true'
-          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ env.GCP_PROJECT_ID }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ env.ADC_PATH }}
+          GOOGLE_CLOUD_QUOTA_PROJECT: ${{ steps.gcp_auth.outputs.project_id }}
           AGY_MODEL: ${{ inputs.model || vars.AGY_MODEL || '' }}
           AGY_EFFORT: ${{ inputs.effort || vars.AGY_EFFORT || '' }}
         run: |
@@ -209,13 +211,15 @@ jobs:
           fi
           node "${ARGS[@]}"
 
-      # Stage 3 (GitHub token only, GCP creds unset): validate JSON, sanitize output, publish.
+      - name: Clean up GCP ADC credentials
+        if: ${{ always() }}
+        run: rm -f "$ADC_PATH"
+
+      # Stage 3 (GitHub token only, GCP creds already removed): validate JSON, sanitize output, publish.
       - name: Validate review and publish (or dry-run summary)
         if: ${{ steps.fetch.outputs.should_review == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GOOGLE_APPLICATION_CREDENTIALS: ''
-          AGY_ADC_AUTH: ''
         run: |
           ARGS=(
             .github/agy-pr-review/run-review.mjs
