@@ -55,6 +55,7 @@ function parseArgs(argv) {
     timeout: process.env.AGY_TIMEOUT || '10m',
     dryRun: true,
     includeInternal: false,
+    allowClosed: false,
     inputReview: null,
     keepTmp: false,
   };
@@ -112,6 +113,9 @@ function parseArgs(argv) {
       case '--include-internal':
         opts.includeInternal = true;
         break;
+      case '--allow-closed':
+        opts.allowClosed = true;
+        break;
       case '--input-review':
         opts.inputReview = path.resolve(next());
         break;
@@ -132,6 +136,9 @@ function parseArgs(argv) {
   }
   if ((opts.stage === 'all' || opts.stage === 'fetch') && (!Number.isInteger(opts.pr) || opts.pr <= 0)) {
     throw new Error('A valid positive --pr <number> is required');
+  }
+  if (opts.allowClosed && !opts.dryRun) {
+    throw new Error('--allow-closed is only allowed with --dry-run');
   }
   return opts;
 }
@@ -154,6 +161,7 @@ Options:
   --dry-run                Validate and print summary without posting to GitHub (default)
   --post                   Post validated COMMENT review and allowlisted label via gh
   --include-internal       Do not skip repo members/collaborators (useful for local testing)
+  --allow-closed           Allow dry-run backtesting on already closed/merged PRs
   --input-review <file>    Skip invoking agy and validate/publish a saved JSON output file
   --keep-tmp               Keep auto-created temporary work directory after exit
 `);
@@ -220,7 +228,7 @@ function appendStepSummary(markdown) {
 }
 
 function stageFetch(opts, workDir) {
-  const {repo, pr, maxRounds, includeInternal} = opts;
+  const {repo, pr, maxRounds, includeInternal, allowClosed} = opts;
   const prData = ghApiJson(`repos/${repo}/pulls/${pr}`);
   const files = ghApiJson(`repos/${repo}/pulls/${pr}/files?per_page=100`);
   const commits = ghApiJson(`repos/${repo}/pulls/${pr}/commits?per_page=100`);
@@ -276,7 +284,7 @@ function stageFetch(opts, workDir) {
   let shouldReview = true;
   let skipReason = null;
 
-  if (prData.state !== 'open') {
+  if (!allowClosed && prData.state !== 'open') {
     shouldReview = false;
     skipReason = `PR #${pr} is ${prData.state}`;
   } else if (prData.draft) {
@@ -297,12 +305,13 @@ function stageFetch(opts, workDir) {
     skipReason = `HEAD commit ${shortHeadSha} was already reviewed in round ${roundState.count}`;
   }
 
+  // Omit `state` when --allow-closed is set so historical dry-runs stay blind to PR outcome.
   const context = {
     repo,
     prNumber: prData.number,
     title: prData.title,
     url: prData.html_url,
-    state: prData.state,
+    ...(allowClosed ? {} : {state: prData.state}),
     draft: Boolean(prData.draft),
     createdAt: prData.created_at,
     baseRef: prData.base?.ref ?? 'main',
