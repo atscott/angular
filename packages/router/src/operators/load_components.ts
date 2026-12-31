@@ -14,9 +14,9 @@ import {RouterConfigLoader} from '../router_config_loader';
 import {ActivatedRoute} from '../router_state';
 import {TreeNode} from '../utils/tree';
 
-export function loadComponents(
+export function loadComponents<T extends Pick<NavigationTransition, 'targetRouterState'>>(
   configLoader: RouterConfigLoader,
-): MonoTypeOperatorFunction<NavigationTransition> {
+): MonoTypeOperatorFunction<T> {
   return switchMap((t) => {
     const loaders = collectComponentLoaders(t.targetRouterState!._root, configLoader);
     return loaders.length === 0 ? of(t) : from(Promise.all(loaders).then(() => t));

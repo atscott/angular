@@ -135,6 +135,7 @@ export {
   PreloadingStrategy,
   RouterPreloader,
 } from './router_preloader';
+// g3-only export {injectPreloadRoute, PreloadRouteFn, PreloadRouteOptions} from './preload_route';
 export {
   ActivatedRoute,
   ActivatedRouteSnapshot,

@@ -21,17 +21,7 @@ import {
   WritableSignal,
 } from '@angular/core';
 import {BehaviorSubject, combineLatest, EMPTY, from, Observable, of, Subject} from 'rxjs';
-import {
-  catchError,
-  filter,
-  finalize,
-  map,
-  switchMap,
-  take,
-  takeUntil,
-  tap,
-  throwIfEmpty,
-} from 'rxjs/operators';
+import {catchError, filter, finalize, map, switchMap, take, takeUntil, tap} from 'rxjs/operators';
 
 import {createRouterState} from './create_router_state';
 
@@ -68,7 +58,6 @@ import {
 import {
   isNavigationCancelingError,
   isRedirectingNavigationCancelingError,
-  navigationCancelingError,
   redirectingNavigationError,
 } from './navigation_canceling_error';
 import {ActivateRoutes} from './operators/activate_routes';
@@ -983,14 +972,6 @@ export class NavigationTransitions {
 
     return of(t).pipe(
       resolveData(this.paramsInheritanceStrategy),
-      throwIfEmpty(() =>
-        navigationCancelingError(
-          typeof ngDevMode === 'undefined' || ngDevMode
-            ? `At least one route resolver didn't emit any value.`
-            : '',
-          NavigationCancellationCode.NoDataFromResolver,
-        ),
-      ),
       tap(() => {
         const resolveEnd = new ResolveEnd(
           t.id,
@@ -1003,16 +984,24 @@ export class NavigationTransitions {
     );
   }
 
-  private runWithResources(
-    t: NavigationTransition,
-    work$: Observable<NavigationTransition>,
+  /**
+   * @param waitForNonBlocking Whether to also wait for non-blocking resources. See
+   *     `setupAndRunResources`.
+   * @internal
+   */
+  runWithResources<
+    T extends Pick<NavigationTransition, 'newlyCreatedRoutes' | 'targetRouterState'>,
+  >(
+    t: T,
+    work$: Observable<T>,
     abortSignal: AbortSignal,
-  ): Observable<NavigationTransition> {
+    waitForNonBlocking = false,
+  ): Observable<T> {
     if (!this.routerResourcesFeature) {
       return work$;
     }
     const setupResources$ = of(t).pipe(
-      this.routerResourcesFeature.setupAndRunResources(abortSignal),
+      this.routerResourcesFeature.setupAndRunResources(abortSignal, waitForNonBlocking),
     );
     return combineLatest([work$, setupResources$]).pipe(
       // Yield a microtask so activation is always async when router resources are enabled,
@@ -1085,7 +1074,10 @@ export function isBrowserTriggeredNavigation(
   return source !== IMPERATIVE_NAVIGATION;
 }
 
-function rollbackState(t: NavigationTransition, resetFutureSnapshots: boolean): void {
+export function rollbackState(
+  t: Pick<NavigationTransition, 'newlyCreatedRoutes' | 'targetRouterState'>,
+  resetFutureSnapshots: boolean,
+): void {
   for (const r of t.newlyCreatedRoutes ?? []) {
     r._localInjector?.destroy();
     r._localInjector = undefined;

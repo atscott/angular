@@ -7,15 +7,18 @@
  */
 
 import {ComponentRef, EffectRef, InjectionToken} from '@angular/core';
-import {OperatorFunction} from 'rxjs';
+import {MonoTypeOperatorFunction} from 'rxjs';
 import type {NavigationTransition} from './navigation_transition';
 
 import type {ActivatedRoute} from './router_state';
 
 export interface RouterResourcesFeatureImplementation {
-  setupAndRunResources(
+  setupAndRunResources<
+    T extends Pick<NavigationTransition, 'newlyCreatedRoutes' | 'targetRouterState'>,
+  >(
     abortSignal: AbortSignal,
-  ): OperatorFunction<NavigationTransition, NavigationTransition>;
+    waitForNonBlocking?: boolean,
+  ): MonoTypeOperatorFunction<T>;
   createResourceOutletBindingEffects?: (
     componentRef: ComponentRef<unknown>,
     route: ActivatedRoute,

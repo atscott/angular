@@ -18,7 +18,7 @@ import {
   ɵRuntimeError as RuntimeError,
   signal,
 } from '@angular/core';
-import {OperatorFunction, pipe} from 'rxjs';
+import {MonoTypeOperatorFunction, pipe} from 'rxjs';
 import {RuntimeErrorCode} from '../errors';
 import {ResourceContext, ResourceResult, Route} from '../models';
 import {NavigationTransition} from '../navigation_transition';
@@ -69,11 +69,15 @@ function initializeRouteResources(route: ActivatedRoute, parentRoute: ActivatedR
   });
 }
 
-export function setupAndRunResources(
-  abortSignal: AbortSignal,
-): OperatorFunction<NavigationTransition, NavigationTransition> {
+/**
+ * @param waitForNonBlocking Whether to also wait for non-blocking resources to settle. Used when
+ *     preloading, where the resources are destroyed as soon as this completes.
+ */
+export function setupAndRunResources<
+  T extends Pick<NavigationTransition, 'newlyCreatedRoutes' | 'targetRouterState'>,
+>(abortSignal: AbortSignal, waitForNonBlocking = false): MonoTypeOperatorFunction<T> {
   return pipe(
-    switchTap(async ({newlyCreatedRoutes, targetRouterState}) => {
+    switchTap<T>(async ({newlyCreatedRoutes, targetRouterState}) => {
       if (!newlyCreatedRoutes || !targetRouterState || abortSignal.aborted) {
         return;
       }
@@ -105,7 +109,13 @@ export function setupAndRunResources(
       traverse(targetRouterState._root, null);
 
       await Promise.all(resourceSetupPromises);
-      finalizeResources(targetRouterState._root, null, blockingResourcePromises, abortSignal);
+      finalizeResources(
+        targetRouterState._root,
+        null,
+        blockingResourcePromises,
+        abortSignal,
+        waitForNonBlocking,
+      );
       await Promise.all(blockingResourcePromises);
     }),
   );
@@ -120,6 +130,7 @@ function finalizeResources(
   parentRoute: ActivatedRoute | null,
   blockingResourcePromises: Array<Promise<void>>,
   abortSignal: AbortSignal,
+  waitForNonBlocking: boolean,
 ): void {
   const route = stateNode.value;
   if (route && route._resourceContextSignal) {
@@ -129,11 +140,23 @@ function finalizeResources(
     };
     route._futureSnapshot.resources = route.resources;
     if (route._ownResources) {
-      setupBlocking(route, route._ownResources, blockingResourcePromises, abortSignal);
+      setupBlocking(
+        route,
+        route._ownResources,
+        blockingResourcePromises,
+        abortSignal,
+        waitForNonBlocking,
+      );
     }
   }
   for (const childState of stateNode.children) {
-    finalizeResources(childState, route ?? parentRoute, blockingResourcePromises, abortSignal);
+    finalizeResources(
+      childState,
+      route ?? parentRoute,
+      blockingResourcePromises,
+      abortSignal,
+      waitForNonBlocking,
+    );
   }
 }
 
@@ -248,6 +271,7 @@ function setupBlocking(
   resourceResult: ResourceResult,
   blockingResourcePromises: Array<Promise<void>>,
   abortSignal: AbortSignal,
+  waitForNonBlocking: boolean,
 ) {
   if (abortSignal.aborted) return;
   const childInjector = route._localInjector;
@@ -257,6 +281,11 @@ function setupBlocking(
     const internalRes = res as InternalRouterResource;
     if (internalRes[BLOCKING_SYMBOL] !== false) {
       blockingResourcePromises.push(waitForResource(internalRes, childInjector, abortSignal));
+    } else if (waitForNonBlocking) {
+      // A non-blocking resource never fails the navigation, so it does not fail the wait either.
+      blockingResourcePromises.push(
+        waitForResource(internalRes, childInjector, abortSignal).catch(() => {}),
+      );
     }
   }
 }

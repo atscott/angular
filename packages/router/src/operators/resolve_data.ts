@@ -8,9 +8,20 @@
 
 import {EnvironmentInjector, ProviderToken, runInInjectionContext, signal} from '@angular/core';
 import {defer, EMPTY, from, MonoTypeOperatorFunction, Observable, of, throwError} from 'rxjs';
-import {catchError, concatMap, first, map, mergeMap, takeLast, tap} from 'rxjs/operators';
+import {
+  catchError,
+  concatMap,
+  first,
+  map,
+  mergeMap,
+  takeLast,
+  tap,
+  throwIfEmpty,
+} from 'rxjs/operators';
 
+import {NavigationCancellationCode} from '../events';
 import {RedirectCommand, ResolveData} from '../models';
+import {navigationCancelingError, redirectingNavigationError} from '../navigation_canceling_error';
 import type {NavigationTransition} from '../navigation_transition';
 import {
   ActivatedRouteSnapshot,
@@ -20,15 +31,14 @@ import {
   RouterStateSnapshot,
 } from '../router_state';
 import {RouteTitleKey} from '../shared';
+import {DefaultUrlSerializer} from '../url_tree';
 import {getDataKeys, wrapIntoObservable} from '../utils/collection';
 import {getTokenOrFunctionIdentity} from '../utils/preactivation';
 import {isEmptyError} from '../utils/type_guards';
-import {redirectingNavigationError} from '../navigation_canceling_error';
-import {DefaultUrlSerializer} from '../url_tree';
 
-export function resolveData(
+export function resolveData<T extends Pick<NavigationTransition, 'targetSnapshot' | 'guards'>>(
   paramsInheritanceStrategy: 'emptyOnly' | 'always',
-): MonoTypeOperatorFunction<NavigationTransition> {
+): MonoTypeOperatorFunction<T> {
   return mergeMap((t) => {
     const {
       targetSnapshot,
@@ -73,6 +83,14 @@ export function resolveData(
       tap(() => routesProcessed++),
       takeLast(1),
       mergeMap((_) => (routesProcessed === routesNeedingDataUpdates.size ? of(t) : EMPTY)),
+      throwIfEmpty(() =>
+        navigationCancelingError(
+          typeof ngDevMode === 'undefined' || ngDevMode
+            ? `At least one route resolver didn't emit any value.`
+            : '',
+          NavigationCancellationCode.NoDataFromResolver,
+        ),
+      ),
     );
   });
 }
